@@ -1,0 +1,79 @@
+name: Monitoring veřejných videí VLADĚNAplus
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/vladena-plus-monitor.yml'
+permissions:
+  contents: write
+concurrency:
+  group: vladena-plus-monitor
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Zkontrolovat veřejný RSS kanál
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import csv, re, urllib.request, xml.etree.ElementTree as ET
+          from pathlib import Path
+          channel = "UCRtFQGxDPmoWA4hxLOQyqOA"
+          ns = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+          url = "https://www.youtube.com/feeds/videos.xml?channel_id=" + channel
+          req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (public video metadata monitor)"})
+          with urllib.request.urlopen(req, timeout=30) as response:
+              root = ET.fromstring(response.read(2_000_000))
+          if root.tag != "{http://www.w3.org/2005/Atom}feed" or root.findtext("yt:channelId", namespaces=ns) != channel:
+              raise RuntimeError("Neočekávaný RSS feed")
+          path = Path("_monitoring/vladena-plus-videos.csv")
+          fields = ["ID", "URL", "Název"]
+          seen = set()
+          if path.exists():
+              with path.open(encoding="utf-8", newline="") as f:
+                  reader = csv.DictReader(f)
+                  if reader.fieldnames != fields:
+                      raise RuntimeError("Neočekávaná hlavička CSV")
+                  seen.update(row["ID"] for row in reader)
+          entries = root.findall("a:entry", ns)
+          if not entries:
+              raise RuntimeError("Prázdný RSS feed; žádná změna neuložena")
+          new = []
+          for entry in reversed(entries):
+              vid = entry.findtext("yt:videoId", namespaces=ns)
+              title = entry.findtext("a:title", namespaces=ns)
+              if not vid or not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or not title:
+                  raise RuntimeError("Neplatná metadata videa")
+              if entry.findtext("yt:channelId", namespaces=ns) != channel:
+                  raise RuntimeError("Video nepatří sledovanému kanálu")
+              if vid not in seen:
+                  new.append([vid, "https://www.youtube.com/watch?v=" + vid, title])
+                  seen.add(vid)
+          if new:
+              path.parent.mkdir(parents=True, exist_ok=True)
+              init = not path.exists()
+              with path.open("a", encoding="utf-8", newline="") as f:
+                  writer = csv.writer(f)
+                  if init:
+                      writer.writerow(fields)
+                  writer.writerows(new)
+          print("New public videos:", len(new))
+          PY
+      - name: Commit pouze při nových záznamech
+        shell: bash
+        run: |
+          if [ ! -f _monitoring/vladena-plus-videos.csv ]; then exit 0; fi
+          git add -- _monitoring/vladena-plus-videos.csv
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Monitoring: nová veřejná videa VLADĚNAplus"
+          git push origin HEAD:main
