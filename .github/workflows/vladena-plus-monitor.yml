@@ -35,39 +35,53 @@ jobs:
           if root.tag != "{http://www.w3.org/2005/Atom}feed":
               raise RuntimeError("Neočekávaný RSS feed")
           path = Path("_monitoring/vladena-plus-videos.csv")
-          fields = ["ID", "URL", "Název"]
-          seen = set()
+          from datetime import datetime
+          old_fields = ["ID", "URL", "Název"]
+          fields = old_fields + ["Zveřejněno (UTC)"]
+          rows = []
           if path.exists():
               with path.open(encoding="utf-8", newline="") as f:
                   reader = csv.DictReader(f)
-                  if reader.fieldnames != fields:
+                  if reader.fieldnames not in (old_fields, fields):
                       raise RuntimeError("Neočekávaná hlavička CSV")
-                  seen.update(row["ID"] for row in reader)
+                  rows = list(reader)
+                  changed = reader.fieldnames == old_fields
+          else:
+              changed = True
+          seen = {row["ID"]: row for row in rows}
           entries = root.findall("a:entry", ns)
           if not entries:
               raise RuntimeError("Prázdný RSS feed; žádná změna neuložena")
-          new = []
+          new = 0
           for entry in reversed(entries):
               vid = entry.findtext("yt:videoId", namespaces=ns)
               title = entry.findtext("a:title", namespaces=ns)
-              if not vid or not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or not title:
+              published = entry.findtext("a:published", namespaces=ns)
+              if not vid or not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or not title or not published:
                   raise RuntimeError("Neplatná metadata videa")
               if entry.findtext("yt:channelId", namespaces=ns) != channel:
                   raise RuntimeError("Video nepatří sledovanému kanálu")
+              from datetime import timezone
+              published = datetime.fromisoformat(published.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
               if vid not in seen:
-                  new.append([vid, "https://www.youtube.com/watch?v=" + vid, title])
-                  seen.add(vid)
-          if new:
+                  row = dict(zip(fields, [vid, "https://www.youtube.com/watch?v=" + vid, title, published]))
+                  rows.append(row)
+                  seen[vid] = row
+                  new += 1
+                  changed = True
+              elif not seen[vid].get(fields[-1]):
+                  seen[vid][fields[-1]] = published
+                  changed = True
+          if changed:
               path.parent.mkdir(parents=True, exist_ok=True)
-              init = not path.exists()
-              with path.open("a", encoding="utf-8", newline="") as f:
-                  writer = csv.writer(f)
-                  if init:
-                      writer.writerow(fields)
-                  writer.writerows(new)
-          print("New public videos:", len(new))
+              with path.open("w", encoding="utf-8", newline="") as f:
+                  writer = csv.DictWriter(f, fieldnames=fields)
+                  writer.writeheader()
+                  writer.writerows(rows)
+          print("New public videos:", new)
+          print("Rows with publication timestamps:", sum(bool(row.get(fields[-1])) for row in rows), "/", len(rows))
           PY
-      - name: Commit pouze při nových záznamech
+      - name: Commit pouze při změně tabulky
         shell: bash
         run: |
           if [ ! -f _monitoring/vladena-plus-videos.csv ]; then exit 0; fi
@@ -75,5 +89,5 @@ jobs:
           if git diff --cached --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Monitoring: nová veřejná videa VLADĚNAplus"
+          git commit -m "Monitoring: aktualizace veřejných videí VLADĚNAplus"
           git push origin HEAD:main
