@@ -35,20 +35,46 @@ jobs:
           if root.tag != "{http://www.w3.org/2005/Atom}feed":
               raise RuntimeError("Neočekávaný RSS feed")
           path = Path("_monitoring/vladena-plus-videos.csv")
-          from datetime import datetime
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+          from html import unescape
           old_fields = ["ID", "URL", "Název"]
-          fields = old_fields + ["Zveřejněno (UTC)"]
+          previous_fields = old_fields + ["Zveřejněno (UTC)"]
+          fields = previous_fields + ["Datum zveřejnění (Europe/Prague)"]
+          timestamp_field = previous_fields[-1]
+          date_field = fields[-1]
+          prague = ZoneInfo("Europe/Prague")
+          def local_date(stamp):
+              return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(prague).date().isoformat()
           rows = []
           if path.exists():
               with path.open(encoding="utf-8", newline="") as f:
                   reader = csv.DictReader(f)
-                  if reader.fieldnames not in (old_fields, fields):
+                  if reader.fieldnames not in (old_fields, previous_fields, fields):
                       raise RuntimeError("Neočekávaná hlavička CSV")
                   rows = list(reader)
-                  changed = reader.fieldnames == old_fields
+                  changed = reader.fieldnames != fields
           else:
               changed = True
           seen = {row["ID"]: row for row in rows}
+          for row in rows:
+              if row.get(timestamp_field) and not row.get(date_field):
+                  row[date_field] = local_date(row[timestamp_field])
+                  changed = True
+          archive = Path("Případ VLaděnaPlus a ztracená videa/VLADENAplus_ID_nazvy_data.md")
+          imported = 0
+          for line in archive.read_text(encoding="utf-8").splitlines():
+              match = re.fullmatch(r"\| ([A-Za-z0-9_-]{11}) \| (.*) \| (\d{2}\.\d{2}\.\d{4}) \|", line)
+              if not match:
+                  continue
+              vid, title, date = match.groups()
+              if vid in seen:
+                  continue
+              row = dict(zip(fields, [vid, "https://www.youtube.com/watch?v=" + vid, unescape(title), "", datetime.strptime(date, "%d.%m.%Y").date().isoformat()]))
+              rows.append(row)
+              seen[vid] = row
+              imported += 1
+              changed = True
           entries = root.findall("a:entry", ns)
           if not entries:
               raise RuntimeError("Prázdný RSS feed; žádná změna neuložena")
@@ -61,25 +87,27 @@ jobs:
                   raise RuntimeError("Neplatná metadata videa")
               if entry.findtext("yt:channelId", namespaces=ns) != channel:
                   raise RuntimeError("Video nepatří sledovanému kanálu")
-              from datetime import timezone
               published = datetime.fromisoformat(published.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
               if vid not in seen:
-                  row = dict(zip(fields, [vid, "https://www.youtube.com/watch?v=" + vid, title, published]))
+                  row = dict(zip(fields, [vid, "https://www.youtube.com/watch?v=" + vid, title, published, local_date(published)]))
                   rows.append(row)
                   seen[vid] = row
                   new += 1
                   changed = True
-              elif not seen[vid].get(fields[-1]):
-                  seen[vid][fields[-1]] = published
+              elif not seen[vid].get(timestamp_field):
+                  seen[vid][timestamp_field] = published
+                  seen[vid][date_field] = local_date(published)
                   changed = True
           if changed:
+              rows.sort(key=lambda row: (row.get(date_field, ""), not bool(row.get(timestamp_field)), row.get(timestamp_field, ""), row["ID"]))
               path.parent.mkdir(parents=True, exist_ok=True)
               with path.open("w", encoding="utf-8", newline="") as f:
                   writer = csv.DictWriter(f, fieldnames=fields)
                   writer.writeheader()
                   writer.writerows(rows)
+          print("Imported historical videos:", imported)
           print("New public videos:", new)
-          print("Rows with publication timestamps:", sum(bool(row.get(fields[-1])) for row in rows), "/", len(rows))
+          print("Rows with publication timestamps:", sum(bool(row.get(timestamp_field)) for row in rows), "/", len(rows))
           PY
       - name: Commit pouze při změně tabulky
         shell: bash
